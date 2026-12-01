@@ -136,6 +136,163 @@ def conexao_sem_token():
                '        match Self::_start(peer, key, token, conn_type, interface.clone()).await {')
 
 
+RETOMADA_RS = '''
+
+/// Capsula TI: retomada da sessão depois da troca de usuário do Windows.
+///
+/// Na troca de usuário (ou logoff), o serviço encerra o processo `--server` da sessão antiga e
+/// abre outro na nova. A conexão cai e o técnico reconecta sozinho, mas a autorização ficava só
+/// na memória do processo encerrado: o cliente precisava aceitar de novo. Aqui, quando o serviço
+/// manda fechar o processo, as sessões de controle remoto autorizadas vão para um arquivo na
+/// pasta de configuração do serviço (só o sistema lê). O processo novo aceita sem novo aceite só
+/// a mesma sessão (mesmo ID e nome do técnico e o identificador aleatório daquela sessão), uma
+/// vez e em até 90 s. A forma de autorização original é mantida no log do painel.
+#[cfg(target_os = "windows")]
+mod capsulati_retomada {
+    use super::{AuthConnType, ConnAuditPrimaryAuth, SessionKey, AUTHED_CONNS};
+    use hbb_common::{config::Config, log};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const ARQUIVO: &str = "capsulati_retomada.json";
+    const JANELA_S: u64 = 90;
+
+    lazy_static::lazy_static! {
+        static ref AUTORIZACOES: Mutex<HashMap<SessionKey, i64>> = Default::default();
+    }
+
+    fn agora() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn lembrar(key: SessionKey, auth: ConnAuditPrimaryAuth) {
+        AUTORIZACOES.lock().unwrap().insert(key, auth.as_i64());
+    }
+
+    pub(super) fn salvar() {
+        let auths = AUTORIZACOES.lock().unwrap().clone();
+        let lista: Vec<serde_json::Value> = AUTHED_CONNS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.conn_type == AuthConnType::Remote)
+            .filter_map(|c| {
+                auths.get(&c.session_key).map(|auth| {
+                    serde_json::json!({
+                        "peer_id": c.session_key.peer_id,
+                        "name": c.session_key.name,
+                        "session_id": c.session_key.session_id,
+                        "auth": auth,
+                        "salvo_em": agora(),
+                    })
+                })
+            })
+            .collect();
+        let caminho = Config::path(ARQUIVO);
+        if lista.is_empty() {
+            std::fs::remove_file(&caminho).ok();
+            return;
+        }
+        let total = lista.len();
+        match std::fs::write(&caminho, serde_json::Value::Array(lista).to_string()) {
+            Ok(_) => log::info!("Capsula TI: {} sessão(ões) guardada(s) para retomada", total),
+            Err(e) => log::error!("Capsula TI: falha ao guardar sessões para retomada: {}", e),
+        }
+    }
+
+    pub(super) fn consumir(key: &SessionKey) -> Option<ConnAuditPrimaryAuth> {
+        let caminho = Config::path(ARQUIVO);
+        let texto = std::fs::read_to_string(&caminho).ok()?;
+        let lista: Vec<serde_json::Value> = serde_json::from_str(&texto).unwrap_or_default();
+        let t = agora();
+        let mut achado = None;
+        let mut resto = Vec::new();
+        for e in lista {
+            let salvo = e["salvo_em"].as_u64().unwrap_or(0);
+            if salvo > t || t - salvo > JANELA_S {
+                continue;
+            }
+            if achado.is_none()
+                && e["peer_id"].as_str() == Some(key.peer_id.as_str())
+                && e["name"].as_str() == Some(key.name.as_str())
+                && e["session_id"].as_u64() == Some(key.session_id)
+            {
+                achado = e["auth"].as_i64();
+                continue;
+            }
+            resto.push(e);
+        }
+        if resto.is_empty() {
+            std::fs::remove_file(&caminho).ok();
+        } else {
+            std::fs::write(&caminho, serde_json::Value::Array(resto).to_string()).ok();
+        }
+        let auth = match achado? {
+            1 => ConnAuditPrimaryAuth::Click,
+            2 => ConnAuditPrimaryAuth::TemporaryPassword,
+            3 => ConnAuditPrimaryAuth::PermanentPassword,
+            _ => return None,
+        };
+        log::info!("Capsula TI: sessão retomada depois da troca de usuário");
+        Some(auth)
+    }
+}
+
+/// Capsula TI: chamado pelo IPC quando o serviço manda fechar o processo `--server`.
+#[cfg(target_os = "windows")]
+pub fn capsulati_retomada_salvar() {
+    capsulati_retomada::salvar();
+}
+'''
+
+
+def retomada_troca_usuario():
+    # Só no Suporte (conexões de entrada): ver o comentário em RETOMADA_RS.
+    conn = 'src/server/connection.rs'
+    # 1. Guarda a forma de autorização de cada sessão de controle remoto autorizada.
+    substituir(conn,
+               '        self.normalize_conn_audit_auth_fields();\n'
+               '        let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});\n',
+               '        self.normalize_conn_audit_auth_fields();\n'
+               '        #[cfg(target_os = "windows")]\n'
+               '        if auth_conn_type == AuthConnType::Remote {\n'
+               '            capsulati_retomada::lembrar(self.session_key(), self.conn_audit_primary_auth);\n'
+               '        }\n'
+               '        let mut audit = json!({"peer": ((&self.lr.my_id, &self.lr.my_name)), "type": conn_type});\n')
+    # 2. No login, a mesma sessão guardada entra sem novo aceite (antes de clique/senha).
+    substituir(conn,
+               '            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)\n',
+               '            #[cfg(target_os = "windows")]\n'
+               '            if let Some(auth) = capsulati_retomada::consumir(&self.session_key()) {\n'
+               '                self.set_conn_audit_primary_auth(auth);\n'
+               '                self.trusted_device = None;\n'
+               '                self.require_2fa.take();\n'
+               '                if !self.send_logon_response_and_keep_alive().await {\n'
+               '                    return false;\n'
+               '                }\n'
+               '                self.try_start_cm(lr.my_id.clone(), lr.my_name.clone(), self.authorized);\n'
+               '                return true;\n'
+               '            }\n'
+               '            if (password::approve_mode() == ApproveMode::Click && !allow_logon_screen_password)\n')
+    p = Path(conn)
+    p.write_text(p.read_text(encoding='utf-8') + RETOMADA_RS, encoding='utf-8')
+    print(f'  ✓ {conn} (módulo capsulati_retomada)')
+    # 3. Ao receber o fechamento do serviço (troca de sessão), guarda as sessões antes de sair.
+    substituir('src/ipc.rs',
+               '            log::info!("Receive close message");\n'
+               '            if EXIT_RECV_CLOSE.load(Ordering::SeqCst) {\n',
+               '            log::info!("Receive close message");\n'
+               '            if EXIT_RECV_CLOSE.load(Ordering::SeqCst) {\n'
+               '                #[cfg(target_os = "windows")]\n'
+               '                if is_server() {\n'
+               '                    crate::server::capsulati_retomada_salvar();\n'
+               '                }\n')
+
+
 def metadados_windows(meta, app):
     nome, empresa = meta['nome_exibicao'], meta['empresa']
     copyright_ = f'Copyright (C) 2026 {empresa}. Baseado no RustDesk (AGPL-3.0).'
@@ -212,6 +369,8 @@ def main():
     config_embutida(custom)
     servidor_padrao(host, key)
     conexao_sem_token()
+    if args.edicao == 'cliente':
+        retomada_troca_usuario()
     if args.plataforma in ('windows', 'todas'):
         metadados_windows(meta, custom['app-name'])
     if args.plataforma in ('macos', 'todas'):

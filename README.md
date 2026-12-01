@@ -27,6 +27,12 @@ Base: RustDesk **1.5.3**, compilado com os mesmos passos do workflow oficial.
   - Windows: nome do produto, empresa, descrição e direitos autorais.
   - macOS: nome do app, bundle id e esquema de link `capsulati-remote://` e `capsulati-suporte://`.
 - Sem verificação de atualização da RustDesk. Clientes personalizados não baixam o RustDesk oficial por cima.
+- **Troca de usuário no Windows sem novo aceite** (só no Capsula TI Suporte instalado):
+  - Na troca de usuário ou no logoff, o serviço reinicia o processo que atende a conexão, e o técnico reconecta sozinho.
+  - O Suporte guarda a sessão autorizada num arquivo da pasta de configuração do serviço (`capsulati_retomada.json`, que só o sistema lê).
+  - O processo novo aceita sem novo aceite só a mesma sessão: mesmo técnico e mesmo identificador aleatório. Vale uma vez e em até 90 s.
+  - A janela de conexão aparece na tela do novo usuário, e o painel continua derrubando técnicos sem login ou bloqueados.
+  - Não vale para o Suporte Rápido (portátil, sem serviço) nem para o macOS.
 
 Tudo isso fica em `scripts/aplicar_marca.py`. Cada alteração confere o texto original do RustDesk e **para a compilação com erro claro** se algo mudou numa versão nova.
 
